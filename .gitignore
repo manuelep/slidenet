@@ -1,0 +1,62 @@
+# ---- Output della compilazione (tools/ scrive in dist/ accanto al .tex) ----
+dist/
+
+# ---- File ausiliari LaTeX / beamer (in qualunque sottocartella) ----
+*.aux
+*.log
+*.out
+*.toc
+*.lof
+*.lot
+*.nav
+*.snm
+*.vrb
+*.fls
+*.fdb_latexmk
+*.synctex.gz
+*.synctex(busy)
+*.bbl
+*.blg
+*.bcf
+*.run.xml
+*.idx
+*.ilg
+*.ind
+*.glo
+*.gls
+*.glg
+*.acn
+*.acr
+*.alg
+*.xdv
+*.dvi
+*.listing
+*.lol
+*.thm
+*.tdo
+*.auxlock
+*.pyg
+*.figlist
+*.makefile
+*-blx.bib
+*-converted-to.*
+_minted*/
+*.markdown.in
+*.markdown.lua
+
+# ---- PDF generati ----
+# I PDF prodotti dalla compilazione finiscono in dist/. Se non vuoi versionare
+# alcun PDF nel repository, togli il commento alla riga seguente:
+# *.pdf
+
+# ---- Sistema operativo ed editor ----
+.DS_Store
+__MACOSX/
+Thumbs.db
+desktop.ini
+*~
+*.swp
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+.idea/

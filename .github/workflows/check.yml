@@ -1,0 +1,15 @@
+# Controllo di coerenza della repository del modulo (cartelle, modulo.json, immagini duplicate).
+# Non compila i PDF: per quello usa "python tools/slidenet.py build" in locale o su Overleaf.
+name: check
+on:
+  push:
+  pull_request:
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python tools/slidenet.py check

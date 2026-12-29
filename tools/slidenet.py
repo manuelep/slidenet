@@ -12,16 +12,23 @@ Guida completa: README.md nella radice della repository.
 import argparse
 import json
 import os
+import queue
 import re
 import shutil
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 MANIFEST = "slidenet.json"      # gestito dallo script: provenienza delle sezioni e rete di repo
 MODULO = "modulo.json"      # modificabile a mano: titolo e ordine delle sezioni del modulo
 SEZ_DIR = "sezioni"
+VERSIONE = "1.1.1"
 TEMA_DIR = "common"
+TOOLS_DIR = "tools"
+COMPONENTI = (TEMA_DIR, TOOLS_DIR)   # cartelle condivise, collegate a una repository sorgente
+ETICHETTE_COMPONENTI = {TEMA_DIR: "tema", TOOLS_DIR: "strumenti"}
 NOME_RE = re.compile(r"^[a-z0-9][a-z0-9_]*$")
 NOMI_RISERVATI = {"common", "tools"}
 ESTENSIONI_IMMAGINI = {".png", ".jpg", ".jpeg", ".pdf", ".gif", ".svg", ".eps"}
@@ -380,18 +387,59 @@ def cmd_derive(a):
     print("Per correggerla usa 'contribute %s'; per riceverne le novita' usa 'update %s'." % (nome, nome))
 
 
-def cmd_tema(a):
-    """Collega la cartella common/ (tema, preambolo, loghi) alla repository sorgente unica."""
+def cmd_componente(a):
+    """Collega common/ (tema) o tools/ (strumenti) a una repository sorgente."""
     richiedi_subtree()
     richiedi_pulito()
     m = carica()
-    if TEMA_DIR in m["derivati"] or Path(TEMA_DIR).exists():
-        raise Errore("%s/ esiste gia'. Per aggiornarlo usa 'update %s'." % (TEMA_DIR, TEMA_DIR))
+    nome = a.cartella
+    if nome in m["derivati"]:
+        raise Errore("%s/ e' gia' collegata a %s (%s).\nPer aggiornarla usa 'update %s'; per passare a un'altra versione "
+                     "cambia il campo \"ref\" in %s e lancia 'update'."
+                     % (nome, m["derivati"][nome]["origine"], m["derivati"][nome]["ref"], nome, MANIFEST))
     url = risolvi_url(a.origine, m)
-    aggiungi_derivato(m, TEMA_DIR, TEMA_DIR, url, a.ref or "main")
+    ref = a.ref or "main"
+    # controlli preliminari, prima di toccare qualsiasi file
+    if head_remoto(url, ref) is None:
+        raise Errore("Il branch o tag '%s' non esiste in %s." % (ref, url))
+    prima = out("rev-parse", "HEAD")
+    sostituita = False
+    if Path(nome).exists():
+        residui = [f for f in out("ls-files", "--others", "--exclude-standard", nome).splitlines()
+                   if "__pycache__" not in f]
+        if residui:
+            raise Errore("In %s/ ci sono file non tracciati che andrebbero persi:\n  %s\nSpostali o aggiungili a git "
+                         "e riprova." % (nome, "\n  ".join(residui[:10])))
+        if not conferma("La cartella %s/ esiste gia': la sostituisco con quella della sorgente? "
+                        "Eventuali modifiche locali andranno perse." % nome, a.si):
+            print("Annullato.")
+            return
+        git("rm", "-r", "-q", "--", nome)
+        if Path(nome).exists():          # resti non tracciati (es. __pycache__)
+            shutil.rmtree(nome, ignore_errors=True)
+        git("commit", "-m", "Rimuove la copia locale di %s (sostituita dalla sorgente)" % nome)
+        sostituita = True
+    try:
+        aggiungi_derivato(m, nome, nome, url, ref)
+    except Errore:
+        if sostituita:               # ripristina lo stato iniziale se il collegamento non riesce
+            git("reset", "--hard", prima)
+            print("Collegamento non riuscito: ripristinata la situazione precedente.", file=sys.stderr)
+        raise
     salva(m)
-    commit_se_serve("Registra la provenienza del tema", MANIFEST)
-    print("Tema collegato da %s." % url)
+    commit_se_serve("Registra la provenienza di %s" % nome, MANIFEST)
+    print("%s/ collegata a %s (%s)." % (nome, url, ref))
+    print("Per recepire le novita' della sorgente: 'update %s'. Non modificare %s/ in questa repository."
+          % (nome, nome))
+    if nome == TOOLS_DIR and sostituita:
+        print("Da ora lo script in uso e' quello della sorgente: controllane la versione con --version.")
+
+
+def cmd_tema(a):
+    """Scorciatoia: collega common/ alla repository sorgente del tema."""
+    a.cartella = TEMA_DIR
+    a.si = getattr(a, "si", False)
+    cmd_componente(a)
 
 
 def cmd_update(a):
@@ -403,7 +451,7 @@ def cmd_update(a):
     nomi = a.nomi or list(m["derivati"])
     for n in nomi:
         if n not in m["derivati"]:
-            raise Errore("'%s' non e' una sezione derivata o il tema collegato." % n)
+            raise Errore("'%s' non e' una sezione derivata ne' un componente collegato (common, tools)." % n)
     da_fare = []
     for n in nomi:
         e = m["derivati"][n]
@@ -440,8 +488,8 @@ def cmd_contribute(a):
     m = carica()
     nome = a.nome
     e = m["derivati"].get(nome)
-    if not e or nome == TEMA_DIR:
-        raise Errore("'%s' non e' una sezione derivata. Il tema si modifica nella sua repository." % nome)
+    if not e or nome in COMPONENTI:
+        raise Errore("'%s' non e' una sezione derivata. Tema e strumenti si modificano nella loro repository." % nome)
     git("fetch", e["origine"], e["ref"])
     if albero("FETCH_HEAD^{tree}") == albero("HEAD:%s" % e["prefisso"]):
         print("La sezione '%s' e' identica all'origine: non c'e' niente da proporre." % nome)
@@ -471,7 +519,7 @@ def cmd_detach(a):
     richiedi_pulito()
     m = carica()
     nome, nuovo = a.nome, a.nuovo_nome
-    if nome not in m["derivati"] or nome == TEMA_DIR:
+    if nome not in m["derivati"] or nome in COMPONENTI:
         raise Errore("'%s' non e' una sezione derivata." % nome)
     valida_nome(nuovo)
     if nuovo == nome:
@@ -504,7 +552,7 @@ def cmd_remove(a):
     richiedi_pulito()
     m = carica()
     nome = a.nome
-    if nome in m["derivati"] and nome != TEMA_DIR:
+    if nome in m["derivati"] and nome not in COMPONENTI:
         pref = m["derivati"].pop(nome)["prefisso"]
     elif nome in m["proprie"]:
         if not conferma("'%s' e' una sezione propria: la elimino da questa repository?" % nome, a.si):
@@ -672,7 +720,7 @@ def cmd_status(a):
                 stato = "modifiche locali (proponile con contribute %s)" % nome
             else:
                 stato = "allineata"
-        righe.append((nome, "tema" if nome == TEMA_DIR else "derivata", stato))
+        righe.append((nome, ETICHETTE_COMPONENTI.get(nome, "derivata"), stato))
     # cartelle non registrate
     sez = Path(SEZ_DIR)
     if sez.exists():
@@ -747,7 +795,7 @@ def cmd_compose(a):
 def cmd_check(a):
     m = carica()
     errori, avvisi = [], []
-    for n in m["proprie"] + [x for x in m["derivati"] if x != TEMA_DIR]:
+    for n in m["proprie"] + [x for x in m["derivati"] if x not in COMPONENTI]:
         pref = Path(prefisso_sezione(n))
         if not pref.exists():
             errori.append("%s: la cartella %s non esiste" % (n, pref))
@@ -774,7 +822,7 @@ def cmd_check(a):
     for v in avvisi:
         print("avviso   " + v)
     if a.compila and not errori:
-        obiettivi = ["%s/standalone.tex" % prefisso_sezione(n) for n in m["proprie"] + [x for x in m["derivati"] if x != TEMA_DIR]
+        obiettivi = ["%s/standalone.tex" % prefisso_sezione(n) for n in m["proprie"] + [x for x in m["derivati"] if x not in COMPONENTI]
                      if (Path(prefisso_sezione(n)) / "standalone.tex").exists()]
         for t in obiettivi:
             if compila(t) != 0:
@@ -786,15 +834,128 @@ def cmd_check(a):
     return 0
 
 
-def compila(tex):
+RIGHE_FINESTRA = 8     # righe dell'output di compilazione mostrate in modo scorrevole
+
+
+def _ansi_ok():
+    """True se il terminale accetta le sequenze di controllo (cursore, colori)."""
+    if not sys.stdout.isatty() or os.environ.get("TERM") == "dumb":
+        return False
+    if os.name == "nt":
+        os.system("")       # abilita le sequenze ANSI nelle console di Windows 10 o successivo
+    return True
+
+
+def _pulisci(riga):
+    riga = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", riga)           # codici colore/cursore del contenitore
+    riga = riga.replace("\t", "    ")
+    return re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", "", riga).rstrip()
+
+
+def _errori_latex(righe, massimo=8):
+    """Estrae dall'output le righe che indicano errori LaTeX (file:riga: o '! ...')."""
+    trovati = []
+    for r in righe:
+        if (r.startswith("! ") or re.match(r"^\S+\.(tex|sty|cls):\d+:", r)) and r not in trovati:
+            trovati.append(r)
+    return trovati[:massimo]
+
+
+def compila(tex, righe=RIGHE_FINESTRA, completo=False):
+    """Compila con Docker. Di default mostra solo una finestra scorrevole di poche righe e l'esito;
+    l'output integrale viene salvato in <cartella del file>/dist/<nome>.build.log."""
     if not shutil.which("docker"):
         raise Errore("Docker non e' installato o non e' nel PATH: serve per compilare (vedi README).")
-    return subprocess.call(["docker", "compose", "run", "--rm", "latex", tex])
+    if completo:
+        return subprocess.call(["docker", "compose", "run", "--rm", "latex", tex])
+    return _compila_compatto(["docker", "compose", "run", "--rm", "-T", "latex", tex], tex, max(1, righe))
+
+
+def _compila_compatto(cmd, tex, righe):
+    p = Path(tex)
+    dist = p.parent / "dist"
+    dist.mkdir(parents=True, exist_ok=True)
+    log_console = dist / ("%s.build.log" % p.stem)
+    tty = _ansi_ok()
+    colori = tty and "NO_COLOR" not in os.environ
+    DIM, VERDE, ROSSO, FINE = ("\033[2m", "\033[32m", "\033[31m", "\033[0m") if colori else ("", "", "", "")
+    t0 = time.time()
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+    coda = queue.Queue()
+
+    def lettore():
+        for grezza in iter(proc.stdout.readline, b""):          # binario: \r non viene trasformato in a capo
+            raw = grezza.decode("utf-8", errors="replace")
+            segmenti = [x for x in raw.rstrip("\r\n").split("\r") if x.strip()]   # barre di avanzamento con \r
+            coda.put(_pulisci(segmenti[-1]) if segmenti else "")
+        coda.put(None)
+    threading.Thread(target=lettore, daemon=True).start()
+
+    finestra, tutte = [], []
+    altezza = 0
+    ultimo = 0.0
+
+    def disegna(forza=False):
+        nonlocal altezza, ultimo
+        if not tty or (not forza and time.time() - ultimo < 0.08):
+            return
+        ultimo = time.time()
+        colonne = max(20, shutil.get_terminal_size((80, 24)).columns - 1)
+        giro = "|/-\\"[int(time.time() * 8) % 4]
+        blocco = ["%s Compilazione di %s... %d s" % (giro, tex, int(time.time() - t0))] + finestra
+        out_s = ("\033[%dA" % altezza) if altezza else ""
+        for i, riga in enumerate(blocco):
+            out_s += "\033[2K\r" + (riga[:colonne] if i == 0 else DIM + riga[:colonne] + FINE) + "\n"
+        altezza = len(blocco)
+        sys.stdout.write(out_s)
+        sys.stdout.flush()
+
+    if not tty:
+        print("Compilazione di %s (output completo in %s)..." % (tex, log_console))
+    try:
+        with open(log_console, "w", encoding="utf-8") as logf:
+            while True:
+                try:
+                    riga = coda.get(timeout=0.1)
+                except queue.Empty:
+                    disegna()
+                    continue
+                if riga is None:
+                    break
+                logf.write(riga + "\n")
+                tutte.append(riga)
+                finestra.append(riga)
+                del finestra[:-righe]
+                disegna()
+        rc = proc.wait()
+    except KeyboardInterrupt:
+        proc.terminate()
+        if tty and altezza:
+            sys.stdout.write("\r\033[%dA\033[J" % altezza)
+        raise
+    if tty and altezza:
+        sys.stdout.write("\r\033[%dA\033[J" % altezza)      # cancella la finestra: resta solo l'esito
+        sys.stdout.flush()
+    durata = time.time() - t0
+    pdf = dist / ("%s.pdf" % p.stem)
+    avvisi = sum(1 for r in tutte if "Warning:" in r)
+    if rc == 0:
+        print("%s[OK]%s %s compilato in %.1f s%s -> %s" % (VERDE, FINE, tex, durata,
+              (" (%d avvisi)" % avvisi) if avvisi else "", pdf))
+    else:
+        print("%s[ERRORE]%s compilazione di %s fallita (codice %s, %.1f s)" % (ROSSO, FINE, tex, rc, durata))
+        err = _errori_latex(tutte)
+        for e in (err or tutte[-10:]):
+            print("  " + e[:200])
+        log_latex = dist / ("%s.log" % p.stem)
+        if log_latex.exists():
+            print("Log LaTeX: %s" % log_latex)
+    print("Output completo: %s" % log_console)
+    return rc
 
 
 def cmd_build(a):
-    rc = compila(a.file or "main.tex")
-    return rc
+    return compila(a.file or "main.tex", righe=a.righe, completo=a.completo)
 
 
 # ----------------------------------------------------------------------------
@@ -802,6 +963,7 @@ def cmd_build(a):
 # ----------------------------------------------------------------------------
 def costruisci_parser():
     p = argparse.ArgumentParser(prog="slidenet", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--version", action="version", version="slidenet %s" % VERSIONE)
     sub = p.add_subparsers(dest="comando", metavar="<comando>")
 
     def nuovo(nome, aiuto, funzione):
@@ -827,9 +989,16 @@ def costruisci_parser():
     sp.add_argument("--ref", help="branch o tag (default: sezione/<nome>)")
     sp.add_argument("--usa", action="store_true", help="aggiungila anche a modulo.json")
 
-    sp = nuovo("tema", "collega la cartella common/ alla repository sorgente del tema", cmd_tema)
+    sp = nuovo("componente", "collega common/ (tema) o tools/ (strumenti) a una repository sorgente", cmd_componente)
+    sp.add_argument("cartella", choices=COMPONENTI)
+    sp.add_argument("origine", help="URL della repository sorgente (o nome di un peer)")
+    sp.add_argument("ref", nargs="?", help="branch o tag (default: main; per gli strumenti consigliato un tag)")
+    sp.add_argument("--si", action="store_true", help="non chiedere conferma se la cartella esiste gia'")
+
+    sp = nuovo("tema", "scorciatoia di 'componente common': collega il tema alla sua repository sorgente", cmd_tema)
     sp.add_argument("origine")
     sp.add_argument("ref", nargs="?")
+    sp.add_argument("--si", action="store_true")
 
     sp = nuovo("update", "aggiorna le sezioni derivate (tutte, e il tema, se non indichi il nome)", cmd_update)
     sp.add_argument("nomi", nargs="*")
@@ -865,6 +1034,9 @@ def costruisci_parser():
 
     sp = nuovo("build", "compila un file .tex con Docker (default: main.tex)", cmd_build)
     sp.add_argument("file", nargs="?")
+    sp.add_argument("--righe", type=int, default=RIGHE_FINESTRA,
+                    help="righe di output mostrate durante la compilazione (default: %d)" % RIGHE_FINESTRA)
+    sp.add_argument("--completo", action="store_true", help="mostra tutto l'output, senza finestra scorrevole")
     return p
 
 
